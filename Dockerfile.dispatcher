@@ -1,0 +1,13 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir \
+    aiohttp==3.9.5 \
+    prometheus_client==0.20.0
+
+COPY dispatcher.py .
+
+EXPOSE 8080
+
+CMD ["python", "dispatcher.py"]

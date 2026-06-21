@@ -1,0 +1,9 @@
+# Laptop-side scripts (autoscaler.py, load_test.py, plot_results.py)
+# Run: pip install -r requirements.txt
+
+requests>=2.31.0
+opencv-python>=4.9.0
+matplotlib>=3.8.0
+
+# Optional: official load tester library from the slides
+# pip install git+https://github.com/reconfigurable-ml-pipeline/load_tester

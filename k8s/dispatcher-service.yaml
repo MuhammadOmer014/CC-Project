@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: dispatcher
+spec:
+  selector:
+    app: dispatcher
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+    nodePort: 30080       # accessible from outside: minikube_ip:30080
+  type: NodePort
