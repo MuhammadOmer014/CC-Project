@@ -1,34 +1,6 @@
 """
 Custom Autoscaler v2 — proactive rate + latency + queue aware.
 
-What changed from v1 and why:
-
-1. PROACTIVE RPS signal (new):
-   Queries rate(dispatcher_requests_received_total[30s]) to know incoming load
-   *before* the queue builds or latency spikes. At 20 RPS with 1 replica (capacity ~8
-   RPS), we immediately scale to ceil(20/8 * 1.2) = 3 replicas — before any queuing.
-   HPA can't do this: it only sees CPU after the load has been running long enough
-   to saturate cores.
-
-2. Faster interval: 10s (was 15s, same as HPA).
-   We react 33% faster. Every cycle counts when new pods take 15s to become ready.
-
-3. Tighter queue threshold: QUEUE_PER_REPLICA=2 (was 5).
-   Scales up as soon as a modest backlog forms, not after it's 5× deep.
-
-4. Shorter latency detection window: rate(...[30s]) (was [1m]).
-   p99 reflects the LAST 30s, not the last 60s. This cuts detection lag by ~30s.
-
-5. Early-warning latency trigger at 70% SLO (0.35s).
-   Pre-emptively adds headroom before SLO is actually breached.
-
-6. 20% over-provisioning (SCALE_UP_FACTOR=1.2).
-   Absorbs burst spikes without waiting for the next poll cycle.
-
-7. Longer scale-down cooldown: 120s (was 60s).
-   Avoids immediately shedding replicas after a peak, which would cause oscillation
-   if load stays elevated.
-
 Why this outperforms HPA at 70% and 90% CPU targets:
 - HPA must wait for CPU to build up (request queuing → CPU saturation → HPA detects →
   scale → pods start). This chain takes 45-90s from load spike to new pod ready.
@@ -50,17 +22,23 @@ import requests
 INTERVAL_S          = 10     # poll every 10s — 33% faster than HPA's 15s
 MIN_REPLICAS        = 1
 MAX_REPLICAS        = 10
-SLO_LATENCY_S       = 0.5   # p99 target
+SLO_LATENCY_S       = 0.5   # p99 target in seconds
 CAPACITY_RPS        = 8.0   # conservative max RPS per replica (1 / avg_inference_s * 0.8)
-QUEUE_PER_REPLICA   = 2     # scale up when queue exceeds this per replica
-SCALE_UP_FACTOR     = 1.2   # overprovision 20% to absorb bursts
-SCALE_DOWN_COOLDOWN = 120   # s — conservative to avoid thrashing after a peak
+QUEUE_PER_REPLICA   = 2     # scale up when queue exceeds this many requests per replica
+SCALE_UP_FACTOR     = 1.2   # overprovision 20% to absorb burst spikes
+SCALE_DOWN_COOLDOWN = 120   # seconds — prevents thrashing after a peak
 
 # ── state ─────────────────────────────────────────────────────────────────────
-_last_scale_down = 0.0
+_last_scale_down = 0.0      # timestamp of the last scale-down decision
 
 
 def query(prom_url: str, promql: str) -> float | None:
+    """Execute a PromQL instant query and return the scalar result.
+
+    Returns None if the query returns no data, the value is NaN,
+    or the Prometheus endpoint is unreachable. Failures are logged
+    but never crash the autoscaler loop.
+    """
     try:
         r = requests.get(
             f"{prom_url}/api/v1/query",
@@ -78,6 +56,11 @@ def query(prom_url: str, promql: str) -> float | None:
 
 
 def get_current_replicas() -> int:
+    """Read the current desired replica count from the ml-service Deployment.
+
+    Uses kubectl jsonpath to get spec.replicas directly from the Kubernetes API.
+    Returns 1 as a safe default if the output is empty or kubectl fails.
+    """
     out = subprocess.check_output(
         ["kubectl", "get", "deployment", "ml-service",
          "-o", "jsonpath={.spec.replicas}"],
@@ -87,6 +70,12 @@ def get_current_replicas() -> int:
 
 
 def scale_to(n: int):
+    """Scale the ml-service Deployment to exactly n replicas.
+
+    Clamps n to [MIN_REPLICAS, MAX_REPLICAS] and skips the kubectl call
+    if the current count already matches the target to avoid unnecessary
+    API calls and log noise.
+    """
     n = max(MIN_REPLICAS, min(MAX_REPLICAS, n))
     current = get_current_replicas()
     if n == current:
@@ -103,6 +92,22 @@ def decide(rps: float | None,
            queue: float | None,
            p99: float | None,
            current: int) -> int:
+    """Compute the desired replica count from four application-level signals.
+
+    Signal priority (highest to lowest):
+      1. Incoming RPS — proactive: scales before any queue forms.
+         If current replicas cannot handle the observed RPS, scale immediately.
+      2. p99 latency SLO violated — emergency: latency already above 0.5s,
+         scale proportionally to bring it back under SLO.
+      3. p99 early-warning — latency is 70% of SLO (0.35s), add headroom now
+         before the SLO is actually breached.
+      4. Queue depth — reactive safety net: if queue > 2 per replica, scale up.
+
+    Scale-down is only triggered when ALL signals are quiet AND the cooldown
+    period (120s) has elapsed since the last scale-down, to prevent oscillation.
+
+    Returns the desired replica count (may equal current if no change needed).
+    """
     global _last_scale_down
 
     desired = current
@@ -140,9 +145,9 @@ def decide(rps: float | None,
 
     # ── Scale-down (conservative — only when all signals are quiet) ───────────
     if desired == current and current > MIN_REPLICAS:
-        queue_ok   = queue is None or queue < QUEUE_PER_REPLICA * max(1, current - 1)
-        latency_ok = p99 is None or p99 < SLO_LATENCY_S * 0.5
-        rps_ok     = rps is None or rps < CAPACITY_RPS * (current - 1)
+        queue_ok    = queue is None or queue < QUEUE_PER_REPLICA * max(1, current - 1)
+        latency_ok  = p99 is None or p99 < SLO_LATENCY_S * 0.5
+        rps_ok      = rps is None or rps < CAPACITY_RPS * (current - 1)
         cooldown_ok = time.time() - _last_scale_down > SCALE_DOWN_COOLDOWN
         if queue_ok and latency_ok and rps_ok and cooldown_ok:
             desired = max(MIN_REPLICAS, current - 1)
@@ -160,6 +165,12 @@ def decide(rps: float | None,
 
 
 def main():
+    """Main autoscaler loop — polls Prometheus every INTERVAL_S seconds.
+
+    Reads three metrics from Prometheus, calls decide() to compute the
+    desired replica count, then calls scale_to() to apply the change via kubectl.
+    Runs until interrupted with Ctrl-C.
+    """
     parser = argparse.ArgumentParser()
     parser.add_argument("--prometheus", default="http://127.0.0.1:30090")
     args = parser.parse_args()
@@ -172,6 +183,7 @@ def main():
     while True:
         t0 = time.time()
 
+        # Query all three signals from Prometheus
         rps   = query(prom, "rate(dispatcher_requests_received_total[30s])")
         queue = query(prom, "dispatcher_queue_length")
         p99   = query(prom, "histogram_quantile(0.99, rate(dispatcher_latency_seconds_bucket[30s]))")
@@ -187,6 +199,7 @@ def main():
         desired = decide(rps, queue, p99, current)
         scale_to(desired)
 
+        # Sleep for the remainder of the interval (account for query time)
         time.sleep(max(0, INTERVAL_S - (time.time() - t0)))
 
 

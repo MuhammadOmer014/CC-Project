@@ -11,6 +11,7 @@ NUM_WORKERS     = int(os.environ.get("NUM_WORKERS", "50"))
 PORT            = int(os.environ.get("LISTEN_PORT", "8080"))
 
 # ── prometheus metrics ────────────────────────────────────────────────────────
+# These are scraped by Prometheus every 15s and queried by the custom autoscaler
 RECV    = Counter(  "dispatcher_requests_received_total",  "Requests received from Load Tester")
 DONE    = Counter(  "dispatcher_requests_processed_total", "Requests successfully forwarded")
 DROPPED = Counter(  "dispatcher_requests_dropped_total",   "Requests dropped (queue full)")
@@ -23,7 +24,12 @@ _queue: asyncio.Queue = None   # created inside the event loop
 
 
 async def worker(session: ClientSession):
-    """Pull one request at a time from the queue and forward to an ML replica."""
+    """Continuously pull requests from the shared queue and forward to an ML replica.
+
+    Each worker holds one in-flight request at a time. With NUM_WORKERS=50,
+    up to 50 requests can be in flight concurrently across all ML replicas.
+    The queue decouples the arrival rate (bursty) from the processing rate (steady).
+    """
     while True:
         fut, image_b64, t0 = await _queue.get()
         Q_LEN.dec()
@@ -34,7 +40,7 @@ async def worker(session: ClientSession):
                 timeout=ClientTimeout(total=10.0),
             ) as resp:
                 result = await resp.json()
-            LATENCY.observe(time.perf_counter() - t0)
+            LATENCY.observe(time.perf_counter() - t0)   # record end-to-end latency
             DONE.inc()
             fut.set_result(result)
         except Exception as exc:
@@ -45,7 +51,18 @@ async def worker(session: ClientSession):
 
 
 # ── request handlers ──────────────────────────────────────────────────────────
+
 async def infer_handler(request: web.Request) -> web.Response:
+    """Handle POST /infer — enqueue the request and wait for a worker to process it.
+
+    Flow:
+      1. Increment received counter and extract image from JSON body
+      2. Create a Future that the worker will resolve when inference completes
+      3. Put (future, image, timestamp) on the queue — non-blocking (put_nowait)
+      4. Await the future with a 30s timeout
+      5. Return the label list or an error status code
+    Returns 503 if the queue is full, 504 if a worker takes more than 30s.
+    """
     RECV.inc()
     req = await request.json()
     image_b64 = req["image"]
@@ -70,16 +87,32 @@ async def infer_handler(request: web.Request) -> web.Response:
 
 
 async def metrics_handler(request: web.Request) -> web.Response:
+    """Handle GET /metrics — serve Prometheus metrics in text exposition format.
+
+    Prometheus scrapes this endpoint every 15s (configured in prometheus-config.yaml).
+    The custom autoscaler queries Prometheus to read these metrics.
+    """
     return web.Response(body=generate_latest(),
                         headers={"Content-Type": CONTENT_TYPE_LATEST})
 
 
 async def health_handler(request: web.Request) -> web.Response:
+    """Handle GET /health — Kubernetes readiness probe endpoint.
+
+    Returns 200 OK immediately. If this endpoint responds, the dispatcher
+    is ready to accept and queue inference requests.
+    """
     return web.Response(text="ok")
 
 
 # ── lifecycle ─────────────────────────────────────────────────────────────────
+
 async def on_startup(app):
+    """Create the async queue and spawn all worker coroutines on startup.
+
+    Called once by aiohttp when the server starts. Workers run as background
+    tasks for the lifetime of the process.
+    """
     global _queue
     _queue = asyncio.Queue(maxsize=MAX_QUEUE_SIZE)
     session = ClientSession()
@@ -91,6 +124,10 @@ async def on_startup(app):
 
 
 async def on_cleanup(app):
+    """Cancel all worker tasks and close the HTTP session on shutdown.
+
+    Ensures no connections are leaked when the container stops.
+    """
     for t in app["workers"]:
         t.cancel()
     await asyncio.gather(*app["workers"], return_exceptions=True)
