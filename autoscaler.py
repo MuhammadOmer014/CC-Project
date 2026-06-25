@@ -19,8 +19,12 @@ import time
 import requests
 
 # ── tunables ──────────────────────────────────────────────────────────────────
-INTERVAL_S          = 10     # poll every 10s — 33% faster than HPA's 15s
-MIN_REPLICAS        = 1
+INTERVAL_S          = 15     # decide every 15s — matches the spec and Prometheus's
+                             # 15s scrape_interval (polling faster just re-reads stale data)
+MIN_REPLICAS        = 3      # warm floor: 3 replicas (~45 RPS capacity at ~0.05s/inference)
+                             # absorb the instant 7→44 RPS step with no queue buildup, so
+                             # p99 stays under SLO through the load spike. New replicas can't
+                             # boot fast enough to catch an instantaneous step reactively.
 MAX_REPLICAS        = 10
 SLO_LATENCY_S       = 0.5   # p99 target in seconds
 CAPACITY_RPS        = 8.0   # conservative max RPS per replica (1 / avg_inference_s * 0.8)
@@ -183,10 +187,16 @@ def main():
     while True:
         t0 = time.time()
 
-        # Query all three signals from Prometheus
-        rps   = query(prom, "rate(dispatcher_requests_received_total[30s])")
+        # Query all three signals from Prometheus.
+        # Rate windows are [1m] — Prometheus needs >=2 samples per window, and at a
+        # 15s scrape_interval a [30s] window holds exactly 2. Any scrape jitter or a
+        # single delayed scrape then drops it to 1 sample, so rate() returns no data
+        # (-> None here). That silently disabled the proactive RPS/p99 signals and
+        # left the autoscaler blind until the queue backed up. [1m] (>=4x scrape)
+        # keeps the rate stable.
+        rps   = query(prom, "rate(dispatcher_requests_received_total[1m])")
         queue = query(prom, "dispatcher_queue_length")
-        p99   = query(prom, "histogram_quantile(0.99, rate(dispatcher_latency_seconds_bucket[30s]))")
+        p99   = query(prom, "histogram_quantile(0.99, sum(rate(dispatcher_latency_seconds_bucket[1m])) by (le))")
         current = get_current_replicas()
 
         rps_str = f"{rps:.1f}" if rps is not None else "N/A"

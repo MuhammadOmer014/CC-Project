@@ -52,8 +52,13 @@ session = ort.InferenceSession(onnx_path, sess_options=sess_options)
 # ImageNet class labels used to convert output indices to human-readable names
 CATEGORIES = ResNet18_Weights.IMAGENET1K_V1.meta["categories"]
 
-# ONNX Runtime is thread-safe — one shared session handles all concurrent requests
-executor = ThreadPoolExecutor(max_workers=os.cpu_count())
+# One inference at a time per replica (project spec: "Replicas do not queue any
+# query, they just perform inference on a query at a time"). The pod is limited to
+# 1 CPU, so max_workers=os.cpu_count() would let the *node's* core count of
+# inferences time-slice a single core — inflating per-query latency and making
+# throughput unpredictable. A single worker keeps latency stable and matches the
+# autoscaler's CAPACITY_RPS model; backpressure/queuing lives at the dispatcher.
+executor = ThreadPoolExecutor(max_workers=1)
 
 # Warmup: run one dummy inference so the first real request is not slower
 session.run(None, {"input": np.zeros((1, 3, 224, 224), dtype=np.float32)})

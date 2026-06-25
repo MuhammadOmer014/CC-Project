@@ -1,7 +1,7 @@
 import asyncio
 import time
 import os
-from aiohttp import web, ClientSession, ClientTimeout
+from aiohttp import web, ClientSession, ClientTimeout, TCPConnector
 from prometheus_client import Counter, Gauge, Histogram, generate_latest, CONTENT_TYPE_LATEST
 
 # ── configuration (override via env vars in K8s) ──────────────────────────────
@@ -115,7 +115,12 @@ async def on_startup(app):
     """
     global _queue
     _queue = asyncio.Queue(maxsize=MAX_QUEUE_SIZE)
-    session = ClientSession()
+    # force_close=True opens a fresh TCP connection per request so kube-proxy picks a
+    # backend pod each time, spreading load across ALL ml-service replicas. With the
+    # default keep-alive connector, connections opened while there was 1 replica stay
+    # pinned to that pod, so scaled-up replicas receive zero traffic and the autoscaler
+    # is effectively useless (one pod handles everything → SLO breach under load).
+    session = ClientSession(connector=TCPConnector(force_close=True))
     app["session"] = session
     app["workers"] = [
         asyncio.create_task(worker(session)) for _ in range(NUM_WORKERS)

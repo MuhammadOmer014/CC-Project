@@ -31,9 +31,13 @@ spec:
           httpGet:
             path: /health
             port: 8010
-          initialDelaySeconds: 60
-          periodSeconds: 5
-          failureThreshold: 6
+          # The server only binds /health after the model is loaded and warmed, so a
+          # passing probe already means "ready to infer". Probe early and often so a new
+          # replica receives traffic as soon as it can serve (~15-25s) instead of waiting
+          # out a fixed 60s floor — this is what shrinks the cold-start SLO-violation window.
+          initialDelaySeconds: 5
+          periodSeconds: 2
+          failureThreshold: 30
         livenessProbe:
           httpGet:
             path: /health
